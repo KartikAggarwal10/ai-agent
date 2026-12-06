@@ -127,7 +127,7 @@ class State(TypedDict):
     user_name:str
     email:str
     question : str
-    screenshot_bytes: bytes | None 
+    screenshot_bytes: bytes | None
     result:dict[str, list[str]]
     previous_content_needed: list[str]
     tasks : list[Task]
@@ -807,11 +807,19 @@ async def execute_tool(tool: ToolStep, prv: str, depend_dtte_result: list[str], 
             params=tool.params
         )
     else:
-        result = await tool_nm(
-            state=state,
-            prv=extracted,
-            depended=depend_dtte_result
-        )
+        if tool.tool == "send_email":
+            result = await tool_nm(
+                state=state,
+                prv=extracted,
+                depended=depend_dtte_result,
+                params=tool.params,
+            )
+        else:
+            result = await tool_nm(
+                state=state,
+                prv=extracted,
+                depended=depend_dtte_result,
+            )
 
     return result
 

@@ -344,7 +344,7 @@ async function getStoredCredentials(userName, email) {
                         <ConfirmOrEditProductPanel key = {index} interrupt={interrupt} onSubmit={interrupt_res} />
                     )
                 }
-                if(interrupt.action === "verify_email") {
+                if(interrupt.action === "confirm_send_email") {
                     return ( <ConfirmEmail key = {index} interrupt={interrupt} onSubmit={interrupt_res} />)
                 }
                 if(interrupt.action === "preview_post") {
@@ -632,19 +632,17 @@ function ConfirmEmail({interrupt, onSubmit}) {
         payload.approved = false;
         payload.updated_params = updated_params
         payload.feedback = feedback
+
         onSubmit(payload)
     }
     
     // ❌ Reject
     function handleReject() {
-        onSubmit({ approved: false, feedback: "User rejected the order." });
+        onSubmit({ approved: false, feedback: "User rejected the order."});
     }
     return(
     <div>
         {interrupt.message}
-        {!change_to_email &&<span onDoubleClick={() => setchange_To_email(true)} >to_email : {to_email}</span> }
-        {change_to_email &&(<div> <input type = "text" value={to_email} onChange={(e) => setTo_email(e.target.value)}/> <button onClick={() => setchange_To_email(false)}>done</button> </div>)}
-        
         {!change_subject &&<span onDoubleClick={() => setchange_subject(true)} >subject : {subject}</span> }
         {change_subject &&(<div> <input type = "text" value={subject} onChange={(e) => setsubject(e.target.value)}/> <button onClick={() => setchange_subject(false)}>done</button> </div>)}
         
@@ -673,7 +671,7 @@ function ConfirmEmail({interrupt, onSubmit}) {
                     style={{width: "100%",boxSizing: "border-box",borderRadius: 5,border: "1px solid #ccc",padding: "8px 10px",fontSize: 13,resize: "vertical",}}
                 />
             </div>
-
+            <input type="text" value={to_email} onChange={(e)=> setTo_email(e.target.value)}/>
             {/* Action buttons */}
             <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
                 <button
@@ -697,7 +695,7 @@ function ConfirmEmail({interrupt, onSubmit}) {
                     ❌ Reject
                 </button>
             </div>
-
+            
     </div>
     )
 }
