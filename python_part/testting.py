@@ -1,10 +1,15 @@
 import asyncio
 import base64
 import json
+import os
 from datetime import datetime
+import httpx
 import websockets
+
 HOST = "localhost"
 PORT = 8765
+
+
 # Keep track of connected browser clients so we can push a
 # "take a screenshot now" request to them at any time.
 # The most recently received screenshot (raw bytes). An LLM-driven
@@ -14,9 +19,8 @@ class helper:
         self.connected_clients = set()
         self.latest_screenshot = None
         self.stored_credentials = {}
+        self.pending_doc_id = None
 
-
-    
     async def send_message(self, message_type: str, data):
         if not self.connected_clients:
             print("No connected clients")
@@ -32,14 +36,65 @@ class helper:
             *(client.send(message) for client in self.connected_clients)
         )
 
+    async def verify_social_credentials(self, email: str, password: str) -> tuple[bool, str, str]:
+        """Verify social email/password against the Posts DB/MCP and return (ok, user_id, message)."""
+        # 1. Prefer the live Posts MCP session so its _session is also populated
+        try:
+            from langraph_agent import mcp_sessions
+            posts_session = mcp_sessions.get("posts")
+            if posts_session is not None:
+                res = await posts_session.call_tool(
+                    "login",
+                    arguments={"email": email, "password": password},
+                )
+                raw_text = res.content[0].text if res.content else ""
+                try:
+                    parsed = json.loads(raw_text)
+                except Exception:
+                    return False, "", raw_text or "Unexpected response from posts login tool."
 
-    async def handler(self,websocket):
+                if parsed.get("success") is True and parsed.get("id"):
+                    return True, str(parsed["id"]), "Verified against Posts database."
+                return False, "", parsed.get("message") or parsed.get("error") or "Invalid email or password."
+        except Exception as e:
+            print(f"[WARNING] MCP posts login check failed, falling back to direct HTTP: {e}")
+
+        # 2. Direct HTTP fallback against POSTS_API_BASE
+        api_base = os.getenv(
+            "POSTS_API_BASE_LOGIN",
+            "https://social-media-app-seven-fawn.vercel.app/api/",
+        ).strip()
+        if api_base and not api_base.startswith(("http://", "https://")):
+            api_base = f"https://{api_base}"
+        if api_base and not api_base.endswith("/"):
+            api_base += "/"
+        api_key = os.getenv("POSTS_API_KEY", "your-api-key")
+
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(
+                    f"{api_base}login",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={"email": email, "password": password},
+                )
+                resp.raise_for_status()
+                parsed = resp.json()
+            if parsed.get("success") is True and parsed.get("id"):
+                return True, str(parsed["id"]), "Verified against Posts database."
+            return False, "", parsed.get("message") or parsed.get("error") or "Invalid email or password."
+        except Exception as e:
+            return False, "", f"Could not verify social credentials: {e}"
+
+    async def handler(self, websocket):
         self.connected_clients.add(websocket)
         print(f"Client connected. Total clients: {len(self.connected_clients)}")
         try:
             async for message in websocket:
                 data = json.loads(message)
-                
+
                 if data.get("type") == "hello":
                     creds = data.get("credentials")
                     if creds:
@@ -49,8 +104,79 @@ class helper:
                         print("[INFO] No credentials received from frontend at startup.")
 
                 elif data.get("type") == "init_credentials":
-                    self.stored_credentials = data.get("credentials", {})
-                    print(f"[INFO] Updated stored credentials: {self.stored_credentials}")
+                    credentials = data.get("credentials", {})
+                    allowed_fields = {
+                        "social_media_user_name",
+                        "social_media_password",
+                        "ecommerce_user_name",
+                        "ecommerce_password",
+                    }
+                    if not isinstance(credentials, dict) or set(credentials) - allowed_fields:
+                        await websocket.send(json.dumps({
+                            "type": "credential_error",
+                            "message": "Invalid credential fields.",
+                        }))
+                        continue
+                    if any(not isinstance(value, str) or not value for value in credentials.values()):
+                        await websocket.send(json.dumps({
+                            "type": "credential_error",
+                            "message": "Credential fields must be non-empty text.",
+                        }))
+                        continue
+
+                    social_fields = {
+                        "social_media_user_name",
+                        "social_media_password",
+                    }
+                    ecommerce_fields = {
+                        "ecommerce_user_name",
+                        "ecommerce_password",
+                    }
+                    has_social_fields = bool(social_fields & credentials.keys())
+                    if has_social_fields and not social_fields.issubset(credentials):
+                        await websocket.send(json.dumps({
+                            "type": "credential_error",
+                            "message": "Provide both social account fields together.",
+                        }))
+                        continue
+                    has_ecommerce_fields = bool(ecommerce_fields & credentials.keys())
+                    if has_ecommerce_fields and not ecommerce_fields.issubset(credentials):
+                        await websocket.send(json.dumps({
+                            "type": "credential_error",
+                            "message": "Provide both shop account fields together.",
+                        }))
+                        continue
+
+                    accounts = []
+                    if social_fields.issubset(credentials):
+                        ok, user_id, msg = await self.verify_social_credentials(
+                            credentials["social_media_user_name"],
+                            credentials["social_media_password"],
+                        )
+                        if not ok:
+                            await websocket.send(json.dumps({
+                                "type": "credential_error",
+                                "message": f"Social account verification failed: {msg}",
+                            }))
+                            continue
+                        # Store all three: email, password, and verified user_id
+                        self.stored_credentials["social_media_user_name"] = credentials["social_media_user_name"]
+                        self.stored_credentials["social_media_password"] = credentials["social_media_password"]
+                        self.stored_credentials["social_media_user_id"] = user_id
+                        accounts.append(f"social account (verified user_id: {user_id})")
+
+                    if ecommerce_fields.issubset(credentials):
+                        self.stored_credentials["ecommerce_user_name"] = credentials["ecommerce_user_name"]
+                        self.stored_credentials["ecommerce_password"] = credentials["ecommerce_password"]
+                        accounts.append("shop account")
+
+                    await websocket.send(json.dumps({
+                        "type": "credentials_saved",
+                        "accounts": accounts,
+                        "social_media_user_id": self.stored_credentials.get("social_media_user_id", ""),
+                        "message": f"Verified and saved credentials for {' and '.join(accounts)}.",
+                    }))
+                    print(f"[INFO] Credentials verified/saved for: {', '.join(accounts)}")
 
                 elif data.get("type") == "screenshot":
                     await self.handle_screenshot(data["image"])
@@ -66,7 +192,7 @@ class helper:
                         self._graph = builder()
                     graph = self._graph
                     config = {"configurable": {"thread_id": "session_1"}}
-                    
+
                     async for event in graph.astream(Command(resume=user_payload), config=config, stream_mode="updates"):
                         if "__interrupt__" in event:
                             interrupt_payload = event["__interrupt__"][0].value
@@ -74,57 +200,30 @@ class helper:
                             break
                 elif data.get("type") == "question":
                     question = data.get("question", "")
-                    email = data.get("email")
-                    user_name = data.get("user_name")
+                    email = data.get("email") or ""
+                    user_name = data.get("user_name") or ""
                     print("Question received:", question[:80] if question else "")
 
-                    # -------------------------------------------------------------
-                    # Check if user sent pasted data with more than 20 lines
-                    # If so, activate embeddings pipeline just like embeddings.py
-                    # -------------------------------------------------------------
-                    from embedding_service import embedding_service, is_more_than_20_lines
-
-                    if question and is_more_than_20_lines(question):
-                        line_count = len(question.strip().splitlines())
-                        print(f"[INFO] Pasted data with {line_count} lines (>20) detected! Executing embeddings pipeline (embeddings.py)...")
-
-                        await self.send_message(
-                            "procedure",
-                            f"Embeddings Pipeline Activated\n"
-                            f"Detected {line_count} lines of pasted text (> 20 lines).\n"
-                            f"Chunking with RecursiveCharacterTextSplitter, indexing into FAISS vectorstore, "
-                            f"and running Hybrid Retrieval (FAISS + BM25 + CrossEncoder Reranker)..."
-                        )
-
-                        loop = asyncio.get_running_loop()
-                        result = await loop.run_in_executor(
-                            None,
-                            embedding_service.process_pasted_data,
-                            question
-                        )
-
-                        formatted_output = (
-                            f"📄 Embeddings Processing Complete:\n"
-                            f"• Total Chunks Created & Indexed: {result['chunk_count']}\n"
-                            f"• Formulated Query: \"{result['query']}\"\n"
-                            f"• Context Chunks Retrieved: {result['retrieved_count']}\n\n"
-                            f"🤖 Assistant Answer (Strictly Context-Based):\n"
-                            f"{result['answer']}"
-                        )
-                        await self.send_message("result", formatted_output)
-                        continue
+                    pending_doc_id = self.pending_doc_id
+                    self.pending_doc_id = None
 
                     await self.start_graph({
                         "user_name": user_name,
                         "email": email,
                         "question": question,
+                        "instruction": "",
+                        "doc_id": pending_doc_id,
+                        "memory_id": None,
+                        "screenshot_bytes": None,
                         "tasks": [],
+                        "completed_tasks": [],
                         "result": {},
                         "previous_content_needed": [],
                         "need_img": False,
-                        # Pass stored credentials into LangGraph State
+                        # Pass all stored credentials (including social email, password, and user_id)
                         "social_media_user_name": self.stored_credentials.get("social_media_user_name", ""),
                         "social_media_password": self.stored_credentials.get("social_media_password", ""),
+                        "social_media_user_id": self.stored_credentials.get("social_media_user_id", ""),
                         "ecommerce_user_name": self.stored_credentials.get("ecommerce_user_name", ""),
                         "ecommerce_password": self.stored_credentials.get("ecommerce_password", ""),
                     })
@@ -134,26 +233,14 @@ class helper:
             self.connected_clients.discard(websocket)
             print(f"Client disconnected. Total clients: {len(self.connected_clients)}")
 
-
-    async def handle_screenshot(self,image_data_url: str):
+    async def handle_screenshot(self, image_data_url: str):
         """image_data_url looks like: data:image/png;base64,AAAA..."""
         if "," in image_data_url:
             image_data_url = image_data_url.split(",", 1)[1]
 
         image_bytes = base64.b64decode(image_data_url)
         self.latest_screenshot = image_bytes
-
-        # filename = f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
-        # with open(filename, "wb") as f:
-        #     f.write(image_bytes)
-
-        # print(f"Received screenshot -> saved as {filename}")
-
         return image_bytes
-
-        # ---- Hand off to your LLM here ----
-        # e.g. send `image_bytes` (or `filename`) into your model call.
-
 
     async def request_screenshot(self):
         """
@@ -166,7 +253,6 @@ class helper:
             return
         message = json.dumps({"type": "capture_request"})
         await asyncio.gather(*(client.send(message) for client in self.connected_clients))
-
 
     async def start_graph(self, initial_input):
         from langraph_agent import builder
@@ -188,8 +274,7 @@ class helper:
     async def demo_trigger_loop(self):
         """
         Simple demo: type 'capture' + Enter in this terminal to trigger a
-        screenshot request. Replace this with wherever your LLM logic lives
-        (e.g. call `await request_screenshot()` inside a tool call handler).
+        screenshot request.
         """
         loop = asyncio.get_event_loop()
         while True:
@@ -199,10 +284,8 @@ class helper:
             elif line.strip().lower() == "start":
                 await self.start_graph({"tasks": []})
 
-
     async def main(self):
         async with websockets.serve(self.handler, HOST, PORT):
             print(f"WebSocket server running on ws://{HOST}:{PORT}")
             print("Type 'capture' + Enter to request a screenshot from connected browsers.")
             await self.demo_trigger_loop()
-

@@ -3,30 +3,56 @@ from langgraph.types import interrupt
 from langchain_core.messages import HumanMessage
     # Import your LLM so we can use it to rewrite content
 from llm_config import llm 
-async def hitl_login_wrapper(original_tool, state, prv, depended, params=None):
+async def hitl_login_wrapper(original_tool, state, prv, depended, params=None, session_name=None):
     """
     Auto-logs in if credentials exist in state; otherwise informs that credentials are absent.
     """
-    if params is None:
-        params = {}
+    params = dict(params or {})
 
-    # Check for social media or ecommerce credentials in state
-    email = state.get("social_media_user_name") or state.get("ecommerce_user_name")
-    password = state.get("social_media_password") or state.get("ecommerce_password")
+    if session_name == "posts":
+        email = state.get("social_media_user_name")
+        password = state.get("social_media_password")
+    elif session_name == "ecommerce":
+        email = state.get("ecommerce_user_name")
+        password = state.get("ecommerce_password")
+    else:
+        email = state.get("social_media_user_name") or state.get("ecommerce_user_name")
+        password = state.get("social_media_password") or state.get("ecommerce_password")
 
     if email and password:
         params["email"] = email
         params["password"] = password
-        print(f"[INFO] Auto-logging in with stored credentials for {email}")
-        return await original_tool(state, prv, depended, str(params))
+        print(f"[INFO] Auto-logging in ({session_name or 'default'}) with stored credentials for {email}")
+        return await original_tool(state, prv, depended, params)
 
     # If no credentials exist, do not block the graph with an interrupt
     return "Notice: No login credentials provided in database. Actions requiring authentication will generate content for manual execution."
-async def hitl_accept_follow_wrapper(original_tool, state, prv, depended, params=None):
-    if params is None:
-        params = {}
 
-    current_params = params.copy()
+
+async def hitl_accept_follow_wrapper(original_tool, state, prv, depended, params=None):
+    current_params = dict(params or {})
+    upstream = "\n\n".join(p for p in [prv, "\n".join(depended or [])] if p and p.strip())
+
+    # Extract userId from upstream output (e.g., get_user_requests) if not already in params
+    if not current_params.get("userId") and upstream:
+        user_goal = state.get("instruction") or state.get("question") or ""
+        extract_prompt = f"""
+Extract the target userId to accept a follow request for from the upstream tool output below.
+User request: "{user_goal}"
+Upstream tool output:
+{upstream}
+
+Return ONLY valid JSON: {{"userId": "<id or empty string>"}}
+"""
+        try:
+            res = await llm.ainvoke([HumanMessage(content=extract_prompt)])
+            clean_json = res.content.replace("```json", "").replace("```", "").strip()
+            parsed = json.loads(clean_json)
+            if parsed.get("userId"):
+                current_params["userId"] = str(parsed["userId"]).strip()
+        except Exception as e:
+            print(f"[WARNING] Failed to extract userId from upstream output: {e}")
+
     if not current_params.get("userId"):
         return "Error: Missing required 'userId' for accepting the follow request."
 
@@ -42,11 +68,14 @@ async def hitl_accept_follow_wrapper(original_tool, state, prv, depended, params
     if not user_response.get("approved"):
         return "Follow request was not accepted; confirmation was declined."
 
-    updated_params = user_response.get("updated_params", current_params)
+    updated_params = dict(user_response.get("updated_params") or current_params)
     if not updated_params.get("userId"):
         return "Error: Missing required 'userId' for accepting the follow request."
 
-    return await original_tool(state, prv, depended, str(updated_params))
+    if state.get("social_media_user_id") and not updated_params.get("user_id"):
+        updated_params["user_id"] = state["social_media_user_id"]
+
+    return await original_tool(state, prv, depended, updated_params)
 async def hitl_confirm_create_product(original_tool, tool_name, state, prv, depended, params=None):
     """
     Interrupts the graph to ask the user to confirm or edit a product
@@ -177,16 +206,51 @@ async def hitl_confirm_create_order(original_tool, tool_name, state, prv, depend
         except Exception as e:
             print(f"Failed to parse rewrite: {e}")
 async def hitl_create_post_wrapper(original_tool, state, prv, depended, params=None):
-    if params is None:
-        params = {}
-        
-    current_params = params.copy()
-    
-    # Check if social media credentials exist
+    current_params = dict(params or {})
+    upstream = "\n\n".join(p for p in [prv, "\n".join(depended or [])] if p and p.strip())
+
+    # If upstream tools (e.g. rag, summarize, browser_search) produced content and any
+    # core post fields are missing, synthesize them before showing the preview modal.
+    if upstream and (
+        not str(current_params.get("title", "")).strip()
+        or not str(current_params.get("content", "")).strip()
+        or not str(current_params.get("category", "")).strip()
+    ):
+        user_goal = state.get("instruction") or state.get("question") or ""
+        draft_prompt = f"""
+Create a social media post draft using ONLY the provided context and user request.
+User request: "{user_goal}"
+Context from previous tools:
+{upstream}
+
+Existing partial fields (keep non-empty values if appropriate):
+  title: {current_params.get('title', '')}
+  content: {current_params.get('content', '')}
+  category: {current_params.get('category', '')}
+  tags: {json.dumps(current_params.get('tags') or [])}
+
+Return ONLY valid JSON with keys: 'title', 'content', 'category', and 'tags' (array of strings).
+"""
+        try:
+            res = await llm.ainvoke([HumanMessage(content=draft_prompt)])
+            clean_json = res.content.replace("```json", "").replace("```", "").strip()
+            drafted = json.loads(clean_json)
+            for field in ("title", "content", "category"):
+                if not str(current_params.get(field, "")).strip() and drafted.get(field):
+                    current_params[field] = drafted[field]
+            if not current_params.get("tags") and isinstance(drafted.get("tags"), list):
+                current_params["tags"] = drafted["tags"]
+        except Exception as e:
+            print(f"[WARNING] Failed to synthesize post draft from upstream output: {e}")
+            if not str(current_params.get("content", "")).strip():
+                current_params["content"] = upstream
+
+    # Check if verified social media credentials exist (user_id for API + email/password for see_post)
     has_credentials = bool(
-        state.get("social_media_user_name") and state.get("social_media_password")
+        state.get("social_media_user_id")
+        or (state.get("social_media_user_name") and state.get("social_media_password"))
     )
-    
+
     while True:
         # 1. Pause graph for user review
         prompt_message = "Preview the post." if has_credentials else "⚠️ No social media credentials found. Review generated content below:"
@@ -196,9 +260,9 @@ async def hitl_create_post_wrapper(original_tool, state, prv, depended, params=N
             "message": prompt_message,
             "has_credentials": has_credentials
         })
-        
+
         # 2. User approved the post
-        updated_params = user_response.get("updated_params", current_params)
+        updated_params = dict(user_response.get("updated_params") or current_params)
         if user_response.get("approved"):
             if "published" in user_response:
                 updated_params["published"] = user_response["published"]
@@ -222,8 +286,11 @@ async def hitl_create_post_wrapper(original_tool, state, prv, depended, params=N
                     f"👉 Please copy the generated content above and publish it manually on your account."
                 )
 
+            if state.get("social_media_user_id") and not updated_params.get("user_id"):
+                updated_params["user_id"] = state["social_media_user_id"]
+
             # IF CREDENTIALS ARE PRESENT: Execute API call
-            return await original_tool(state, prv, depended, str(updated_params))
+            return await original_tool(state, prv, depended, updated_params)
             
         # 3. User requested revisions
         feedback = user_response.get("feedback", "Make it better.")

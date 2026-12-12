@@ -11,6 +11,7 @@ from pymongo import MongoClient
 from langchain_core.messages import HumanMessage, SystemMessage
 import asyncio
 from testting import helper
+from uuid import uuid4
 from pydantic import BaseModel, Field
 from sentence_transformers import SentenceTransformer
 import numpy as np
@@ -27,7 +28,7 @@ import os
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from typing import Optional
+from typing import Optional,Literal
 from pathlib import Path
 import asyncio
 from dotenv import load_dotenv
@@ -127,6 +128,9 @@ class State(TypedDict):
     user_name:str
     email:str
     question : str
+    instruction: str
+    doc_id: str | None
+    memory_id: str | None
     screenshot_bytes: bytes | None
     result:dict[str, list[str]]
     previous_content_needed: list[str]
@@ -135,6 +139,7 @@ class State(TypedDict):
     completed_tasks : list[str]
     social_media_user_name : str
     social_media_password : str
+    social_media_user_id : str
     ecommerce_user_name : str
     ecommerce_password : str
 
@@ -176,17 +181,20 @@ async def ask_interview_questions_from_project_displaying(
         SystemMessage(content="You are an expert technical interviewer."),
         HumanMessage(content=content),
     ]
-    res = vision_llm.invoke(messages)
+    res = await vision_llm.ainvoke(messages)
     return res.content
 
 async def rag(state: State, prv: str, depended: list[str]) -> str:
     """RAG tool powered by embedding_service (FAISS + BM25 + CrossEncoder reranker)."""
-    docs = embedding_service.retrieve_context(prv)
+    query = (prv or state.get("instruction") or state.get("question") or "").strip()
+    docs = embedding_service.retrieve_context(query, doc_id=state.get("doc_id"))
+    if state.get("doc_id") is not None and not docs:
+        return "No matching content was found in the attached document."
     context = "\n\n".join(
         d.page_content
         for d in docs
     )
-    return embedding_service.answer_query(prv, context=context)
+    return await embedding_service.aanswer_query(query, context=context)
 async def send_email(
     to_email: str,
     subject: str,
@@ -200,7 +208,6 @@ async def send_email(
 
         gmail_user = os.getenv("GMAIL_USER")
         gmail_password = os.getenv("GMAIL_APP_PASSWORD")
-        print(gmail_user + " -- " + to_email + " -- " + gmail_password)
         if not gmail_user or not gmail_password:
             return "credentials not configured"
 
@@ -244,7 +251,22 @@ async def answer_tool(state: State, prv: str, depended: list[str]) -> str:
     """
     Final answer node — takes prv as input and also the image and gives to llm to answer questions
     """
-    content: list[dict] = [{"type": "text", "text": f"Question: {state['question']}\n\nContext:\n{prv}"}]
+    user_prompt = (state.get("instruction") or state["question"]) if state.get("doc_id") else state["question"]
+    context_parts = []
+    if prv:
+        context_parts.append(prv)
+    if depended:
+        extra_deps = "\n\n".join(d for d in depended if d and d not in (prv or ""))
+        if extra_deps:
+            context_parts.append("Dependent task outputs:\n" + extra_deps)
+    context_str = "\n\n".join(context_parts)
+
+    if f"Original User Question: {user_prompt}" in context_str or f"Question: {user_prompt}" in context_str:
+        text_payload = context_str
+    else:
+        text_payload = f"Question: {user_prompt}\n\nContext:\n{context_str}"
+
+    content: list[dict] = [{"type": "text", "text": text_payload}]
 
     # Bug #10 fix: encode raw PNG bytes to base64 string
     if state.get("screenshot_bytes") is not None:
@@ -265,7 +287,7 @@ async def answer_tool(state: State, prv: str, depended: list[str]) -> str:
         ),
         HumanMessage(content=content),
     ]
-    res = vision_llm.invoke(messages)
+    res = await vision_llm.ainvoke(messages)
     return res.content
 async def browser_search(state: State, prv: str, depended: list[str]):
     for attempt in range(3):
@@ -287,7 +309,7 @@ async def summarize(state: State, prv: str, depended: list[str]):
         SystemMessage("you are a helpfull ai summarizer. you will be given a query. just summarize it."),
         HumanMessage(content=f"query: {prv}")
     ]
-    result = llm.invoke(content)
+    result = await llm.ainvoke(content)
     return result.content
 
 async def memory_search(state: State, prv: str, depended: list[str]) -> str:
@@ -306,7 +328,7 @@ async def memory_search(state: State, prv: str, depended: list[str]) -> str:
     # Fetch all past memories for this user
     past_docs = list(memory_collection.find(
         {"user_name": user_name},
-        {"_id": 0, "message": 1, "response": 1}
+        {"_id": 0, "message": 1, "response": 1, "embedding": 1}
     ))
 
     if not past_docs:
@@ -318,7 +340,8 @@ async def memory_search(state: State, prv: str, depended: list[str]) -> str:
     # Score each memory by cosine similarity
     scored = []
     for doc in past_docs:
-        doc["embedding"] = model.encode(doc.response)
+        if not doc.get("embedding"):
+            continue
         doc_embedding = np.array(doc["embedding"])
         score = cosine_similarity(query_embedding, doc_embedding)
         scored.append((score, doc))
@@ -367,6 +390,22 @@ def make_mcp_wrapper(session_name, tool_name):
                     params = ast.literal_eval(params)
                 except Exception:
                     params = {}
+        else:
+            params = dict(params)
+
+        # Inject verified credentials for Posts MCP tools:
+        # - user_id for create_post, get_user_requests, accept_follow_request
+        # - email + password for get_post (see_post Playwright script)
+        if session_name == "posts":
+            if tool_name in ("create_post", "get_user_requests", "accept_follow_request"):
+                if not params.get("user_id") and state.get("social_media_user_id"):
+                    params["user_id"] = state["social_media_user_id"]
+            elif tool_name == "get_post":
+                if not params.get("email") and state.get("social_media_user_name"):
+                    params["email"] = state["social_media_user_name"]
+                if not params.get("password") and state.get("social_media_password"):
+                    params["password"] = state["social_media_password"]
+
         session = mcp_sessions.get(session_name)
         if not session:
             return f"Error: MCP session {session_name} not found"
@@ -383,7 +422,7 @@ def make_mcp_wrapper(session_name, tool_name):
     # 2. The new HITL interceptor function
     async def final_wrapper(state: State, prv: str, depended: list[str], params: dict = None):
         if tool_name in ["login", "login_posts", "login_ecommerce"]:
-            return await hitl_login_wrapper(base_wrapper, state, prv, depended, params)
+            return await hitl_login_wrapper(base_wrapper, state, prv, depended, params, session_name=session_name)
             
         elif tool_name == "create_post":
             return await hitl_create_post_wrapper(base_wrapper, state, prv, depended, params)
@@ -505,12 +544,118 @@ def generate_plan_readme(question: str, plan: PlannerOutput) -> str:
     lines.append(f"**Screen Capture Needed:** {'Yes 📸' if plan.need_screenshot else 'No ❌'}")
     return "\n".join(lines)
 
+class Split(BaseModel):
+    role: Literal["document_only", "instruction_plus_document", "instruction_only"]
+    head_instruction_lines: int = Field(
+        default=0,
+        description="Number of lines from the very start (L0..L{k-1}) that belong to the user's prompt/request (0 if none).",
+    )
+    tail_instruction_lines: int = Field(
+        default=0,
+        description="Number of lines from the very end that belong to the user's prompt/request (0 if none).",
+    )
+    clean_instruction: str = Field(
+        default="",
+        description="If role is instruction_plus_document, copy or concisely restate ONLY the user's prompt/instructions (never the document body).",
+    )
+
+splitter = llm.with_structured_output(Split, method="function_calling")
+
+
+def _format_numbered_lines_for_split(lines: list[str]) -> str:
+    """Format lines with explicit L{idx} markers so the classifier returns exact line boundaries."""
+    def _clip(line: str, limit: int = 220) -> str:
+        return line if len(line) <= limit else line[:limit] + "...[truncated]"
+
+    if len(lines) <= 60:
+        return "\n".join(f"L{i}: {_clip(line)}" for i, line in enumerate(lines))
+
+    head_block = "\n".join(f"L{i}: {_clip(lines[i])}" for i in range(25))
+    tail_start = len(lines) - 25
+    tail_block = "\n".join(f"L{i}: {_clip(lines[i])}" for i in range(tail_start, len(lines)))
+    return f"{head_block}\n\n[... {len(lines) - 50} middle lines omitted ...]\n\n{tail_block}"
+
+
+async def split_request(text: str) -> tuple[str, str | None]:
+    if len(text) < 4000 and not is_more_than_20_lines(text):
+        return text, None
+
+    lines = text.splitlines()
+    numbered_preview = _format_numbered_lines_for_split(lines)
+    s = await splitter.ainvoke([
+        SystemMessage(
+            content=(
+                "You separate a user's prompt/instructions from a pasted document.\n"
+                "Rules:\n"
+                "- Classify as 'document_only' if the entire input is pasted content (article, logs, notes, code, data) with NO request or question.\n"
+                "- Classify as 'instruction_only' if the entire input is a long prompt/specification rather than reference data to search.\n"
+                "- Classify as 'instruction_plus_document' if the user wrote prompt/instructions (at the top, at the bottom, or both) around a pasted document.\n"
+                "- When 'instruction_plus_document', count how many lines from the top (head_instruction_lines) and from the bottom (tail_instruction_lines) are part of the prompt/instructions, and put ONLY the prompt in clean_instruction."
+            )
+        ),
+        HumanMessage(content=f"Total lines: {len(lines)}\n\n{numbered_preview}"),
+    ])
+
+    if s.role == "instruction_only":
+        return text, None
+    if s.role == "document_only":
+        return "", text
+
+    # Line-boundary slicing avoids brittle verbatim string matching
+    head_k = max(0, min(s.head_instruction_lines, len(lines)))
+    tail_k = max(0, min(s.tail_instruction_lines, len(lines) - head_k))
+    doc_end = len(lines) - tail_k if tail_k > 0 else len(lines)
+
+    head_part = "\n".join(lines[:head_k]).strip()
+    tail_part = "\n".join(lines[doc_end:]).strip() if tail_k > 0 else ""
+    instruction = "\n".join(p for p in (head_part, tail_part) if p).strip() or s.clean_instruction.strip()
+    doc = "\n".join(lines[head_k:doc_end]).strip()
+
+    # Fallback for single-line / very-few-line giant pastes
+    if len(lines) <= 3 and not doc and s.clean_instruction.strip():
+        candidate = text.replace(s.clean_instruction.strip(), "", 1).strip()
+        if candidate and candidate != text.strip():
+            instruction = s.clean_instruction.strip()
+            doc = candidate
+
+    if not instruction:
+        return "", text
+    if not doc:
+        return text, None
+    return instruction, doc
+
 
 async def need_img(state: State):
-    if is_more_than_20_lines(state.get("question", "")):
-        print("[INFO] Question has >20 lines. Ingesting into embeddings...")
-        embedding_service.ingest_pasted_text(state["question"])
+    instruction, doc = await split_request(state["question"])
+    doc_id = state.get("doc_id")
+    memory_id = uuid4().hex
 
+    if doc and not instruction.strip():
+        doc_id = uuid4().hex
+        embedding_service.ingest_pasted_text(doc, doc_id=doc_id)
+        helper.pending_doc_id = doc_id
+        await helper.send_message(
+            "result",
+            "I received and indexed the document. What would you like me to do with it?",
+        )
+        return {
+            "tasks": [],
+            "need_img": False,
+            "doc_id": doc_id,
+            "instruction": "",
+            "memory_id": memory_id,
+        }
+
+    if doc:
+        doc_id = uuid4().hex
+        embedding_service.ingest_pasted_text(doc, doc_id=doc_id)
+        stub = f"[Attached document doc_id={doc_id}, {len(doc)} chars. Use the `rag` tool to query it.]"
+        planner_input = f"{instruction}\n\n{stub}"
+    elif doc_id:
+        stub = f"[Attached document from previous message doc_id={doc_id}. If the request refers to it, use the `rag` tool to query it.]"
+        planner_input = f"{instruction or state['question']}\n\n{stub}"
+    else:
+        planner_input = instruction or state["question"]
     planner = use_img_or_not
 
     messages = [
@@ -534,7 +679,7 @@ async def need_img(state: State):
         - answer
         
         # Posts Server Tools:
-        - create_post (params: title, content, category, cover)
+        - create_post (params: title, content, category, tags, cover, published)
         - get_posts (params: limit, offset, category, author)
         - get_post (params: post_id)
         - login_posts (params: email, password)
@@ -562,6 +707,7 @@ async def need_img(state: State):
         - Do not invent tool names.
         - Return only the structured output.
         - If Task B depends on Task A, then Task A must have a smaller execution order than Task B.
+        - When an attached document stub ([Attached document ... doc_id=...]) is present, use the `rag` tool first to extract the relevant information from it before downstream tools (e.g. `summarize`, `create_post`, `send_email`, `answer`).
         - For each tool in a task, provide an `instruction` field: a concise natural
             language sentence describing what specific information that tool should
             extract from the outputs of the previous tool or dependency task outputs.
@@ -671,7 +817,7 @@ async def need_img(state: State):
         The answer depends on the memory search, so Task 2 depends on Task 1.
         """
         ),
-        HumanMessage(content=state["question"])
+        HumanMessage(content=planner_input)
     ]
     current_plan = None
     retries = 3
@@ -682,13 +828,19 @@ async def need_img(state: State):
             print(f"Error invoking planner: {e}")
         retries -= 1
     if current_plan is None:
-        return {"tasks": [], "need_img": False}
+        return {
+            "tasks": [],
+            "need_img": False,
+            "doc_id": doc_id,
+            "instruction": instruction or state["question"],
+            "memory_id": memory_id,
+        }
     # ─────────────────────────────────────────────────────────────────
     # HUMAN-IN-THE-LOOP: PLAN & README VERIFICATION
     # ─────────────────────────────────────────────────────────────────
     while True:
         # Generate the Markdown spec
-        readme_markdown = generate_plan_readme(state["question"], current_plan)
+        readme_markdown = generate_plan_readme(planner_input, current_plan)
         # Pause the graph and send plan details to frontend
         user_response = interrupt({
             "action": "verify_plan_readme",
@@ -722,7 +874,10 @@ async def need_img(state: State):
     await give_tasks_created_to_user(current_plan.tasks)
     return {
         "tasks": current_plan.tasks,
-        "need_img": current_plan.need_screenshot
+        "need_img": current_plan.need_screenshot,
+        "doc_id": doc_id,
+        "instruction": instruction or state["question"],
+        "memory_id": memory_id
     }
 
 
@@ -773,10 +928,13 @@ async def give_tasks_created_to_user(task):
   #  await give_output_to_user(state,tsk)
 
 async def execute_tool(tool: ToolStep, prv: str, depend_dtte_result: list[str], state: State):
-    parts = []
+    # Never re-inject a giant pasted document into prompts/queries when it is stored in RAG.
+    user_prompt = (state.get("instruction") or state.get("question") or "") if state.get("doc_id") else state.get("question", "")
+    has_prior_data = bool(prv) or bool(depend_dtte_result)
 
-    if state.get("question"):
-        parts.append(f"Original User Question: {state['question']}")
+    parts = []
+    if user_prompt:
+        parts.append(f"Original User Question: {user_prompt}")
 
     if depend_dtte_result:
         parts.append("Outputs from dependent tasks:\n" + "\n\n".join(depend_dtte_result))
@@ -788,13 +946,13 @@ async def execute_tool(tool: ToolStep, prv: str, depend_dtte_result: list[str], 
         parts.append(f"Tool Parameters: {tool.params}")
 
     full_context = "\n\n---\n\n".join(parts)
-    has_prior_data = bool(prv) or bool(depend_dtte_result)
 
-    extracted = (
-        await extract_inputs_from_outputs(tool.instruction, full_context, has_prior_data)
-        if tool.instruction
-        else full_context
-    )
+    if tool.instruction:
+        extracted = await extract_inputs_from_outputs(tool.instruction, full_context, has_prior_data)
+    elif not has_prior_data:
+        extracted = user_prompt
+    else:
+        extracted = full_context
 
     print(f"prv for {tool.tool} (had_prior_data={has_prior_data}) = {extracted}")
     tool_nm = TOOLS[tool.tool]
@@ -833,6 +991,27 @@ async def executor(state: State):
     }
 
     if not pending:
+        final_response = "\n\n".join(
+            str(task_results[-1])
+            for task_results in state.get("result", {}).values()
+            if task_results
+        )
+        memory_id = state.get("memory_id")
+        if final_response and memory_id and memory_collection is not None:
+            memory_collection.update_one(
+                {"_id": memory_id},
+                {
+                    "$setOnInsert": {
+                        "user_name": state.get("user_name", ""),
+                        "message": state.get("question", ""),
+                        "response": final_response,
+                        "embedding": model.encode(final_response).tolist(),
+                    }
+                },
+                upsert=True,
+            )
+        elif final_response and memory_collection is None:
+            print("[WARNING] Conversation memory was not saved: MongoDB is unavailable.")
         return state
 
     ready = [

@@ -34,8 +34,8 @@ logger = logging.getLogger(__name__)
 GOOGLE_AI_KEY   = os.getenv("GOOGLE_AI_KEY")
 DASHSCOPE_KEY   = os.getenv("DASHSCOPE_KEY")
 NVIDIA_KEY      = os.getenv("NVIDIA_KEY")
-ZAI_KEY         = os.getenv("ZAI_KEY")
-TOKENHARBOR_KEY = os.getenv("TOKENHARBOR_KEY")
+ZAI_KEY         = os.getenv("ZAI_KEY") or os.getenv("ZHIPU_KEY")
+TOKENHARBOR_KEY = os.getenv("TOKENHARBOR_KEY") or os.getenv("TOKENHARBOR_API_KEY")
 GROQ_API_KEY    = os.getenv("GROQ_API_KEY")
 # ---------------------------------------------------------------------------
 # Raw LLM instances
@@ -49,7 +49,7 @@ _groq_text = ChatOpenAI(
     temperature=0,
     timeout=60,
     max_retries=1,
-)
+) if GROQ_API_KEY else None
 _google_text = ChatOpenAI(
     api_key=GOOGLE_AI_KEY,
     base_url="https://generativelanguage.googleapis.com/v1beta/openai/",

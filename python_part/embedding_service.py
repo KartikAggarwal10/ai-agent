@@ -20,7 +20,7 @@ import os
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 import logging
-
+from uuid import uuid4
 logger = logging.getLogger(__name__)
 
 # Resolve directory paths reliably regardless of execution working directory
@@ -84,7 +84,9 @@ class EmbeddingService:
         self.ensemble = None
         self.reranker = None
         self.generator = None
-
+        self._documents_by_doc_id: Dict[str, List[Document]] = {}
+        self._bm25_by_doc_id: Dict[str, BM25Retriever] = {}
+        self._faiss_by_doc_id: Dict[str, FAISS] = {}
         self._init_vectorstore()
         self._init_reranker()
         self._init_generator()
@@ -192,7 +194,7 @@ class EmbeddingService:
                     chunks.append(chunk)
             return [Document(page_content=c) for c in chunks]
 
-    def ingest_pasted_text(self, text: str) -> List[Document]:
+    def ingest_pasted_text(self, text: str, doc_id: Optional[str] = None) -> List[Document]:
         """
         Ingest pasted text with > 20 lines into the FAISS vector database.
         Saves updated vector database to disk and refreshes the retrieval pipeline.
@@ -200,6 +202,9 @@ class EmbeddingService:
         documents = self.chunk_text(text)
         if not documents:
             return []
+        doc_id = doc_id or uuid4().hex
+        for document in documents:
+            document.metadata["doc_id"] = doc_id
 
         print(f"[INFO] Chunked pasted text into {len(documents)} chunks.")
 
@@ -207,6 +212,13 @@ class EmbeddingService:
             self.db = FAISS.from_documents(documents, self.embedding)
         else:
             self.db.add_documents(documents)
+
+        self._documents_by_doc_id.setdefault(doc_id, []).extend(documents)
+        self._bm25_by_doc_id.pop(doc_id, None)
+        if doc_id in self._faiss_by_doc_id:
+            self._faiss_by_doc_id[doc_id].add_documents(documents)
+        else:
+            self._faiss_by_doc_id[doc_id] = FAISS.from_documents(documents, self.embedding)
 
         # Persist vectorstore to disk
         try:
@@ -216,12 +228,66 @@ class EmbeddingService:
         except Exception as e:
             print(f"[WARNING] Could not save vectorstore locally: {e}")
 
-        # Rebuild retrievers with the new documents
         self.rebuild_retrievers()
         return documents
 
-    def retrieve_context(self, query: str) -> List[Document]:
+    def retrieve_context(
+        self, query: str, doc_id: Optional[str] = None
+    ) -> List[Document]:
         """Retrieve the top matching document chunks using ContextualCompressionRetriever."""
+        if doc_id is not None:
+            documents = self._documents_by_doc_id.get(doc_id)
+            scoped_db = self._faiss_by_doc_id.get(doc_id)
+            if not documents or (scoped_db is None and self.db is None):
+                return []
+
+            k_val = min(20, len(documents))
+            bm25 = self._bm25_by_doc_id.get(doc_id)
+            if bm25 is None:
+                bm25 = BM25Retriever.from_documents(documents)
+                bm25.k = k_val
+                self._bm25_by_doc_id[doc_id] = bm25
+
+            if scoped_db is not None:
+                vector_retriever = scoped_db.as_retriever(
+                    search_kwargs={"k": k_val}
+                )
+            else:
+                vector_retriever = self.db.as_retriever(
+                    search_kwargs={
+                        "k": k_val,
+                        "fetch_k": max(200, len(documents) * 10),
+                        "filter": {"doc_id": doc_id},
+                    }
+                )
+            ensemble = EnsembleRetriever(
+                retrievers=[vector_retriever, bm25],
+                weights=[0.5, 0.5],
+            )
+            retriever = (
+                ContextualCompressionRetriever(
+                    base_retriever=ensemble,
+                    base_compressor=self.reranker,
+                )
+                if self.reranker
+                else ensemble
+            )
+            try:
+                return retriever.invoke(query)
+            except Exception as e:
+                print(
+                    f"[WARNING] Document-scoped retrieval failed, "
+                    f"falling back to scoped FAISS search: {e}"
+                )
+                if scoped_db is not None:
+                    return scoped_db.similarity_search(query, k=min(5, len(documents)))
+                return self.db.similarity_search(
+                    query,
+                    k=min(5, len(documents)),
+                    fetch_k=max(200, len(documents) * 10),
+                    filter={"doc_id": doc_id},
+                )
+
         if self.compression is None:
             if self.db is not None:
                 return self.db.similarity_search(query, k=5)
@@ -284,6 +350,48 @@ Answer:
 
         return f"Retrieved Context:\n\n{context}"
 
+    async def aanswer_query(self, query: str, context: Optional[str] = None) -> str:
+        """Async variant of answer_query so async LangGraph nodes do not block the event loop."""
+        if context is None:
+            docs = self.retrieve_context(query)
+            context = "\n\n".join(d.page_content for d in docs)
+
+        prompt = f"""Answer only using the context.
+
+Context:
+{context}
+
+Question:
+{query}
+
+Answer:
+"""
+        try:
+            from llm_config import llm
+            from langchain_core.messages import SystemMessage, HumanMessage
+            resp = await llm.ainvoke([
+                SystemMessage(content="You are a helpful AI assistant. Answer strictly using only the provided context."),
+                HumanMessage(content=prompt)
+            ])
+            if resp and resp.content:
+                return resp.content.strip()
+        except Exception as e:
+            print(f"[INFO] Async LLM invoke failed or unconfigured ({e}), using generator.")
+
+        if self.generator:
+            try:
+                res = self.generator(
+                    prompt,
+                    max_new_tokens=256,
+                    truncation=True,
+                    return_full_text=False
+                )
+                return res[0]["generated_text"].strip()
+            except Exception as e:
+                print(f"[ERROR] Generator failed: {e}")
+
+        return f"Retrieved Context:\n\n{context}"
+
     def process_pasted_data(self, text: str, user_query: Optional[str] = None) -> Dict[str, Any]:
         """
         Main entry point for handling pasted data > 20 lines:
@@ -292,7 +400,8 @@ Answer:
         3. Retrieves relevant chunks via hybrid ensemble + reranker
         4. Generates an answer strictly using context
         """
-        documents = self.ingest_pasted_text(text)
+        doc_id = uuid4().hex
+        documents = self.ingest_pasted_text(text, doc_id=doc_id)
 
         query = user_query
         if not query or not query.strip():
@@ -305,7 +414,7 @@ Answer:
             if not query:
                 query = "Summarize the key information, major points, and details provided in this text."
 
-        retrieved_docs = self.retrieve_context(query)
+        retrieved_docs = self.retrieve_context(query, doc_id=doc_id)
         context = "\n\n".join(d.page_content for d in retrieved_docs)
         answer = self.answer_query(query, context=context)
 

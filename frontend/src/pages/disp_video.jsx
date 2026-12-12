@@ -1,5 +1,6 @@
 import { useRef, useState, useEffect, useCallback } from "react";
 // add mike, speak button ui better, avatar attach, human in the loop for display post, in display post correct issue of password
+import CredentialPanel from "../components/CredentialPanel";
 const WS_URL = "ws://localhost:8765";
 
 export default function Display({ userName, email }) {
@@ -12,6 +13,9 @@ export default function Display({ userName, email }) {
     const [messages, setMessages] = useState([]);
     const [interupts, setInterrupts] = useState([]);
     const [result_of_interupts, setInterruptsResults] = useState({});
+    const [credentialStatus, setCredentialStatus] = useState(
+        "Credentials have not been sent to this backend session."
+    );
 
     // Capture screenshot and send it to Python
     const captureAndSend = useCallback(async () => {
@@ -58,29 +62,19 @@ export default function Display({ userName, email }) {
             ws = new WebSocket(WS_URL);
             wsRef.current = ws;
 
-                        ws.onopen = async () => {
+            ws.onopen = () => {
+                if (wsRef.current !== ws) return;
                 console.log("WebSocket connected");
                 setConnected(true);
 
-                // Fetch credentials from DB / localStorage at startup
-                const creds = await getStoredCredentials(userName, email);
-
-                // Send hello + credentials to Python
                 ws.send(
                     JSON.stringify({
                         type: "hello",
                         state: { user_name: userName, email: email },
-                        credentials: creds ? {
-                            social_media_user_name: creds.social_media_user_name || "",
-                            social_media_password: creds.social_media_password || "",
-                            ecommerce_user_name: creds.ecommerce_user_name || "",
-                            ecommerce_password: creds.ecommerce_password || "",
-                        } : null
+                        credentials: null,
                     })
                 );
             };
-// Search the web for recent news about the Jamui Bihar incident and summarize the key findings.
-//Then create a post on my social media with that summary, and also check my latest posts.
 
             ws.onmessage = (event) => {
                 try {
@@ -91,6 +85,12 @@ export default function Display({ userName, email }) {
                     } else if (data.type === "text") {
                         console.log("----> " + data.data)
                         setMessages((prev) => [...prev, data.data]);
+                    } else if (data.type === "credentials_saved") {
+                        setCredentialStatus(
+                            data.message || `Credentials received for ${data.accounts.join(" and ")}.`
+                        );
+                    } else if (data.type === "credential_error") {
+                        setCredentialStatus(data.message);
                     }else if (data.type === "procedure" || data.type === "result") {
     console.log("----> " + data.data);
     setMessages((prev) => [...prev, data.data]);
@@ -105,6 +105,8 @@ export default function Display({ userName, email }) {
             };
 
             ws.onclose = () => {
+                if (wsRef.current !== ws) return;
+                wsRef.current = null;
                 console.log("WebSocket disconnected");
                 setConnected(false);
                 if (!cancelled) {
@@ -123,29 +125,34 @@ export default function Display({ userName, email }) {
         return () => {
             cancelled = true;
             clearTimeout(reconnectTimer);
-            wsRef.current?.close();
+            if (wsRef.current === ws) {
+                wsRef.current = null;
+                ws.close();
+            }
         };
     }, [userName, email, captureAndSend]);
 
-    // Start screen sharing
-
-    // 1. Helper function to check DB / API / localStorage for credentials
-async function getStoredCredentials(userName, email) {
-    try {
-        // Option A: If you have a backend API endpoint that reads from MongoDB:
-        // const response = await fetch(`http://localhost:3000/api/get_credentials?user=${encodeURIComponent(userName || email)}`);
-        // if (response.ok) return await response.json();
-
-        // Option B: From localStorage (if saved on login/setup):
-        const saved = localStorage.getItem("user_credentials");
-        if (saved) {
-            return JSON.parse(saved);
+    function submitCredentials(credentials) {
+        const socket = wsRef.current;
+        if (!socket || socket.readyState !== WebSocket.OPEN) {
+            setCredentialStatus("Connect to the backend before sending credentials.");
+            return false;
         }
-    } catch (err) {
-        console.warn("Could not fetch credentials from DB/storage:", err);
+
+        try {
+            socket.send(JSON.stringify({
+                type: "init_credentials",
+                credentials,
+            }));
+            setCredentialStatus("Sending credentials to the local backend...");
+            return true;
+        } catch {
+            setCredentialStatus("Could not send credentials. Check the backend connection.");
+            return false;
+        }
     }
-    return null;
-}
+
+    // Start screen sharing
 
     async function startScreenShare() {
         try {
@@ -199,6 +206,12 @@ async function getStoredCredentials(userName, email) {
 
     return (
         <>
+            <CredentialPanel
+                connected={connected}
+                onSave={submitCredentials}
+                status={credentialStatus}
+            />
+
             <p>
                 Backend:{" "}
                 {connected ? "Connected ✅" : "Disconnected ❌"}
@@ -350,9 +363,9 @@ async function getStoredCredentials(userName, email) {
                 if(interrupt.action === "preview_post") {
                     return(<ConfirmEditCreatePost key = {index} interrupt={interrupt} onSubmit={interrupt_res}/>)
                 }
-                if(interrupt.action === "confirm_follow_request") {
+                if(interrupt.action === "confirm_accept_follow_request") {
                     return(<div>
-                        {interrupt.message} <button onClick={() => interrupt_res({"approved" : true})}>yes</button> <button onClick={() => interrupt_res()}>no</button>
+                        {interrupt.message} <button onClick={() => interrupt_res({"approved" : true})}>yes</button> <button onClick={() => interrupt_res({ approved: false })}>no</button>
                     </div>)
                 }
                 if (interrupt.action === "verify_plan_readme") {
